@@ -71,6 +71,18 @@ export function orderDue(records, priority = null, now = Date.now()) {
     .sort((a, b) => (b.id === priority) - (a.id === priority) || a.createdAt - b.createdAt);
 }
 
+/**
+ * What an answer to POST /api/archive means. Photos leave this device only on the Worker's own word:
+ * "sent" needs its { ok: true }, "rejected" (dropped for good) needs its own { error } about the data.
+ * Anything else (a Cloudflare 403 page, a 404 mid-deploy, a proxy's 200) is "retry": the photos stay.
+ */
+export function uploadVerdict(status, body) {
+  if (status === 401) return "locked";
+  if (status >= 200 && status < 300) return body?.ok === true ? "sent" : "retry";
+  if ([400, 411, 413, 415].includes(status) && typeof body?.error === "string") return "rejected";
+  return "retry";
+}
+
 /** Local meta merge (mirrors the server): later fields win, `printed` is sticky. */
 export function mergeQueuedMeta(old, inc) {
   const out = { ...(old || {}), ...inc };
@@ -184,7 +196,7 @@ async function sendBatch(rec, names, signal) {
   form.append("meta", JSON.stringify(rec.meta));
   for (const n of names) form.append(n, rec.files[n].blob, n);
   const res = await fetch("/api/archive", { method: "POST", headers: { "x-booth-pin": getPin() }, body: form, signal });
-  return res.status;
+  return { status: res.status, body: await res.json().catch(() => null) };
 }
 
 /** Upload everything due, one request at a time (the shared session first, see orderDue). */
@@ -202,16 +214,17 @@ export async function flush() {
       for (const names of batches) {
         if (paused) break;
         inflight = new AbortController();
-        let status = 0;
-        try { status = await sendBatch(snap, names, inflight.signal); } catch { status = 0; }
+        let status = 0, body = null;
+        try { ({ status, body } = await sendBatch(snap, names, inflight.signal)); } catch { status = 0; }
         inflight = null;
-        if (status >= 200 && status < 300) {
+        const verdict = uploadVerdict(status, body);
+        if (verdict === "sent") {
           await markSent(snap.id, Object.fromEntries(names.map((n) => [n, snap.files[n].rev])), snap.metaRev);
           continue;
         }
         if (paused) break;                         // aborted by pause(): no penalty
-        if (status === 401) return;                // PIN changed: wait for re-unlock
-        if (status === 0 || status >= 500 || status === 408 || status === 429) {
+        if (verdict === "locked") return;                // PIN changed: wait for re-unlock
+        if (verdict === "retry") {
           const rec = await qGet(snap.id);
           // Re-queued meanwhile (new files/meta)? Leave it due now; else back off.
           if (rec && rec.metaRev === snap.metaRev) { rec.tries++; rec.nextAt = Date.now() + backoffMs(rec.tries); await qPut(rec); retryAt(rec.nextAt); }

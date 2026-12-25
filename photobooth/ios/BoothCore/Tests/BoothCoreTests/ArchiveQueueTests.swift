@@ -5,13 +5,24 @@ import XCTest
 final class Stub401: URLProtocol {
     nonisolated(unsafe) static var status = 401
     nonisolated(unsafe) static var pins: [String] = []
+    nonisolated(unsafe) static var body = "{}"
+    /// Statuses for the next requests, then `status`; 0 = the connection drops.
+    nonisolated(unsafe) static var script: [Int] = []
+    nonisolated(unsafe) static var keys: [String] = []
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         Stub401.pins.append(request.value(forHTTPHeaderField: "x-booth-pin") ?? "")
-        let res = HTTPURLResponse(url: request.url!, statusCode: Stub401.status, httpVersion: nil, headerFields: nil)!
+        if let s = request.httpBodyStream {
+            s.open(); var d = Data(), buf = [UInt8](repeating: 0, count: 65536)
+            while case let n = s.read(&buf, maxLength: buf.count), n > 0 { d.append(contentsOf: buf[0..<n]) }
+            if let k = ((try? JSONSerialization.jsonObject(with: d)) as? [String: Any])?["key"] as? String { Stub401.keys.append(k) }
+        }
+        let status = Stub401.script.isEmpty ? Stub401.status : Stub401.script.removeFirst()
+        if status == 0 { client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost)); return }
+        let res = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
         client?.urlProtocol(self, didReceive: res, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data("{}".utf8))
+        client?.urlProtocol(self, didLoad: Data(Stub401.body.utf8))
         client?.urlProtocolDidFinishLoading(self)
     }
     override func stopLoading() {}
@@ -57,5 +68,47 @@ final class ArchiveQueueTests: XCTestCase {
         await q.flush()
         let failure = await q.lastFailure
         XCTAssertEqual(failure, "no PIN")
+    }
+
+    private let jpg = Data([0xFF, 0xD8, 0xFF, 0xE0, 0, 0, 0, 0, 0, 0])
+
+    /// A 403/404 page or someone else's 200 used to delete the photos; now only the Worker's own answer does.
+    func testPhotosStayUntilTheWorkerItselfAnswers() async {
+        defer { Stub401.body = "{}" }
+        for (status, body, left) in [(403, "<html>", 1), (404, "{}", 1), (200, "<html>", 1), (413, "<html>", 1),
+                                     (201, #"{"ok":true}"#, 0), (415, #"{"error":"invalid_content"}"#, 0)] {
+            Stub401.status = status; Stub401.body = body; Stub401.script = []
+            let (q, root) = queue(); defer { try? FileManager.default.removeItem(at: root) }
+            await q.setAPI(api(pin: "1234"))
+            await q.enqueue(ArchiveMeta(id: "mwxm0002-00000000"), files: ["orig-1.jpg": jpg])
+            await q.flush()
+            let n = await q.pending().sessions
+            XCTAssertEqual(n, left, "HTTP \(status) \(body)")
+        }
+    }
+
+    func testAMissingFileDoesntBlockTheRest() async {
+        Stub401.status = 201; Stub401.body = #"{"ok":true}"#; Stub401.script = []; defer { Stub401.body = "{}" }
+        let (q, root) = queue(); defer { try? FileManager.default.removeItem(at: root) }
+        await q.setAPI(api(pin: "1234"))
+        await q.enqueue(ArchiveMeta(id: "mwxm0003-00000000"), files: ["orig-1.jpg": jpg, "orig-2.jpg": jpg])
+        try? FileManager.default.removeItem(at: root.appendingPathComponent("mwxm0003-00000000/orig-1.jpg"))
+        await q.flush()
+        let n = await q.pending().sessions
+        XCTAssertEqual(n, 0)
+    }
+
+    func testPrintAsksOnceMoreWithTheSameKey() async throws {
+        let bits = [[UInt8](repeating: 0, count: PRINT_WIDTH * 8)]
+        let a = api(pin: "1234")
+        Stub401.body = #"{"id":"booth-k-1"}"#; Stub401.status = 201; defer { Stub401.body = "{}"; Stub401.script = [] }
+        for first in [0, 503] {
+            Stub401.script = [first]; Stub401.keys = []
+            let job = try await a.print(bits: bits, height: 8, density: 3, speed: 2, key: "abcdef123456", retryWait: 0)
+            XCTAssertEqual(job.id, "booth-k-1"); XCTAssertEqual(Stub401.keys, ["abcdef123456", "abcdef123456"])
+        }
+        Stub401.script = [400]; Stub401.keys = []
+        do { _ = try await a.print(bits: bits, height: 8, density: 3, speed: 2, retryWait: 0); XCTFail("400 is final") } catch {}
+        XCTAssertEqual(Stub401.keys.count, 1)
     }
 }

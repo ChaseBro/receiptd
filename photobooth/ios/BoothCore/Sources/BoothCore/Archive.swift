@@ -57,6 +57,22 @@ public func pickDrops(_ records: [(id: String, createdAt: Double, bytes: Int)], 
     return drops
 }
 
+/// What an answer to POST /api/archive means (archive.js uploadVerdict). Photos leave this device only on
+/// the Worker's own word: `.sent` needs its { ok: true }, `.rejected` (dropped for good) its own { error }
+/// about the data. Anything else (a Cloudflare 403 page, a 404 mid-deploy, a proxy's 200) is `.retry`.
+public enum UploadVerdict: Equatable, Sendable {
+    case sent, locked, rejected, retry
+    public init(status: Int, body: Data) {
+        let o = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
+        switch status {
+        case 401: self = .locked
+        case 200..<300: self = o?["ok"] as? Bool == true ? .sent : .retry
+        case 400, 411, 413, 415: self = o?["error"] is String ? .rejected : .retry
+        default: self = .retry
+        }
+    }
+}
+
 /// Session metadata (mirrors what the web booth sends; the server sanitizes).
 public struct ArchiveMeta: Codable, Equatable, Sendable {
     public var id: String
@@ -201,7 +217,7 @@ public actor ArchiveQueue {
     private let root: URL
     private var api: BoothAPI?
     private var paused = false, flushing = false
-    private var inflight: Task<Int, Never>?
+    private var inflight: Task<(Int, Data), Never>?
     private var logged = 0, lastLog = 0.0
     private var timer: Task<Void, Never>?
     /// The session being shared ("your photos" on screen): uploaded first. Sticky until another is shared.
@@ -314,20 +330,20 @@ public actor ArchiveQueue {
         return (body, boundary)
     }
 
-    private func send(_ r: Record, _ names: [String]) async -> Int {
-        guard let api, let (body, boundary) = try? multipart(r, names) else { return 0 }
+    private func send(_ r: Record, _ names: [String]) async -> (Int, Data) {
+        guard let api, let (body, boundary) = try? multipart(r, names) else { return (0, Data()) }
         var req = URLRequest(url: api.server.appendingPathComponent("api/archive"))
         req.httpMethod = "POST"
         req.setValue(api.pin, forHTTPHeaderField: "x-booth-pin")
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "content-type")
         req.timeoutInterval = 120
-        let task = Task { () -> Int in
-            do { let (_, res) = try await api.session.upload(for: req, from: body); return (res as? HTTPURLResponse)?.statusCode ?? 0 } catch { return 0 }
+        let task = Task { () -> (Int, Data) in
+            do { let (d, res) = try await api.session.upload(for: req, from: body); return ((res as? HTTPURLResponse)?.statusCode ?? 0, d) } catch { return (0, Data()) }
         }
         inflight = task
-        let status = await task.value
+        let answer = await task.value
         inflight = nil
-        return status
+        return answer
     }
 
     /// Upload everything due, one request at a time (the shared session first, see `orderDue`).
@@ -343,17 +359,24 @@ public actor ArchiveQueue {
         while !paused {
             let recs = all().filter { !done.contains($0.id) }
             guard let next = orderDue(recs.map { ($0.id, $0.createdAt, $0.nextAt) }, priority: priority, now: Date().timeIntervalSince1970).first,
-                  let snap = recs.first(where: { $0.id == next }) else { break }
+                  var snap = recs.first(where: { $0.id == next }) else { break }
             done.insert(snap.id)
+            // A file this record names but the disk lost would fail every send: go on without it.
+            let gone = snap.files.keys.filter { !FileManager.default.fileExists(atPath: dir(snap.id).appendingPathComponent($0).path) }
+            if !gone.isEmpty {
+                for n in gone { snap.files[n] = nil }
+                save(snap); report("file_missing", ["files": gone.count])
+            }
             let batches = planBatches(snap.files.map { ($0.key, $0.value.bytes) }.sorted { $0.0 < $1.0 })
             for names in batches {
                 if paused { return }
-                let status = await send(snap, names)
-                if (200..<300).contains(status) { lastFailure = nil; markSent(snap.id, names.reduce(into: [:]) { $0[$1] = snap.files[$1]!.rev }, snap.metaRev); continue }
+                let (status, body) = await send(snap, names)
+                let verdict = UploadVerdict(status: status, body: body)
+                if verdict == .sent { lastFailure = nil; markSent(snap.id, names.reduce(into: [:]) { $0[$1] = snap.files[$1]!.rev }, snap.metaRev); continue }
                 if paused { return }                       // aborted by pause(): no penalty
                 lastFailure = ArchiveQueue.describe(status)
-                if status == 401 { onLocked?(); return }   // PIN changed: the app re-checks it, then kicks
-                if status == 0 || status >= 500 || status == 408 || status == 429 {
+                if verdict == .locked { onLocked?(); return }   // PIN changed: the app re-checks it, then kicks
+                if verdict == .retry {
                     if var rec = load(snap.id), rec.metaRev == snap.metaRev {
                         rec.tries += 1; rec.nextAt = Date().timeIntervalSince1970 + backoffSeconds(rec.tries); save(rec)
                         kick(after: backoffSeconds(rec.tries) + 0.25)

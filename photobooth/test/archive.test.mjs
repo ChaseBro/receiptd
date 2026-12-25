@@ -9,7 +9,7 @@ import {
   sanitizeMeta, sniffOK, validPrefix,
 } from "../src/archive.ts";
 import { crc32, encodeBitPNG, zipStore, zlibStored } from "../public/archive-codecs.js";
-import { orderDue, backoffMs, fitSize, mergeQueuedMeta, newSessionId, pickDrops, planBatches } from "../public/archive.js";
+import { orderDue, backoffMs, fitSize, mergeQueuedMeta, newSessionId, pickDrops, planBatches, uploadVerdict } from "../public/archive.js";
 
 const T = Date.UTC(2026, 10, 15, 3, 30);   // 2026-11-14 22:30 in New York
 const ID = newSessionId(T, new Uint8Array([0xde, 0xad, 0xbe, 0xef]));
@@ -221,4 +221,13 @@ test("orderDue: the shared session jumps the queue (even out of a backoff), then
   assert.deepEqual(orderDue(recs, "mine", now).map((r) => r.id), ["mine", "a", "b"]);
   assert.deepEqual(orderDue(recs, "b", now).map((r) => r.id), ["b", "a"]);
   assert.deepEqual(orderDue(recs, "gone", now).map((r) => r.id), ["a", "b"]);
+});
+
+test("photos leave the device only on the Worker's own answer", () => {
+  assert.equal(uploadVerdict(201, { ok: true }), "sent");
+  assert.equal(uploadVerdict(200, null), "retry", "someone else's 200 page");
+  assert.equal(uploadVerdict(401, { error: "bad_pin" }), "locked");
+  for (const [st, error] of [[400, "invalid_id"], [413, "file_size"], [415, "invalid_content"]]) assert.equal(uploadVerdict(st, { error }), "rejected");
+  for (const st of [0, 400, 403, 404, 405, 408, 413, 429, 500, 503]) assert.equal(uploadVerdict(st, null), "retry", String(st));
+  assert.equal(uploadVerdict(403, { error: "blocked" }), "retry");
 });
