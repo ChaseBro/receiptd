@@ -146,7 +146,13 @@ app.get("/cprnt/:printerId", async (c) => {
   }
 
   const obj = await c.env.JOBS_R2.get(head.r2Key);
-  if (!obj) return new Response("job binary missing", { status: 410 });
+  if (!obj) {
+    // Bodies are written before their job is queued and R2 is strongly consistent, so this one will
+    // never come: drop the job, or the printer asks for it for ever and nothing behind it prints.
+    console.error("job-binary-missing", printerId, head.jobId);
+    await ackPop(c.env.PRINTER_QUEUE, printerId, head.jobId);
+    return new Response("job binary missing", { status: 410 });
+  }
 
   return new Response(obj.body, {
     status: 200,

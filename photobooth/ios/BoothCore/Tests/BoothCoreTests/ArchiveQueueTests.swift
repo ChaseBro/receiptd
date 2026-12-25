@@ -1,3 +1,4 @@
+import Network
 import XCTest
 @testable import BoothCore
 
@@ -110,5 +111,40 @@ final class ArchiveQueueTests: XCTestCase {
         Stub401.script = [400]; Stub401.keys = []
         do { _ = try await a.print(bits: bits, height: 8, density: 3, speed: 2, retryWait: 0); XCTFail("400 is final") } catch {}
         XCTAssertEqual(Stub401.keys.count, 1)
+    }
+}
+
+/// A server that reads slowly, on this Mac: a big print over bad Wi-Fi.
+final class SlowPrintTests: XCTestCase {
+    func testASlowUploadThatKeepsMovingIsLeftAloneAndADeadOneIsNot() async throws {
+        let body = Data(count: 16_000_000)
+        for (dead, stall) in [(false, 3.0), (true, 1.0)] {
+            let l = try NWListener(using: .tcp, on: .any), q = DispatchQueue(label: "slow")
+            l.newConnectionHandler = { c in
+                c.start(queue: q)
+                var got = 0
+                func more() {
+                    c.receive(minimumIncompleteLength: 1, maximumLength: 400_000) { d, _, _, _ in
+                        guard let d else { return }
+                        got += d.count
+                        if got >= body.count { return c.send(content: Data("HTTP/1.1 201 Created\r\nContent-Length: 10\r\n\r\n{\"id\":\"a\"}".utf8), completion: .idempotent) }
+                        if dead && got > 1_000_000 { return }
+                        q.asyncAfter(deadline: .now() + 0.2) { more() }
+                    }
+                }
+                more()
+            }
+            let ready = expectation(description: "ready")
+            l.stateUpdateHandler = { if case .ready = $0 { ready.fulfill() } }
+            l.start(queue: q)
+            await fulfillment(of: [ready], timeout: 5)
+            var r = URLRequest(url: URL(string: "http://127.0.0.1:\(l.port!.rawValue)/api/print")!)
+            r.httpMethod = "POST"; r.httpBody = body
+            let t0 = Date()
+            let res = try? await dataWatched(.shared, r, stall: stall)
+            let took = Date().timeIntervalSince(t0)
+            if dead { XCTAssertNil(res); XCTAssertLessThan(took, 10) } else { XCTAssertNotNil(res); XCTAssertGreaterThan(took, stall * 1.5, "longer than the limit, and fine") }
+            l.cancel()
+        }
     }
 }

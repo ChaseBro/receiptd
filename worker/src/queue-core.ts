@@ -35,6 +35,33 @@ export function appendJobs(
   return { jobs: next, evicted };
 }
 
+/** Job ids already taken by appendOnce, oldest first. */
+export type Taken = { id: string; at: number };
+/** How long, and how many, taken ids are remembered: far beyond any "try again" on a printing screen. */
+export const TAKEN_MS = 7 * 86400e3;
+export const MAX_TAKEN = 1000;
+
+/**
+ * Append a job unless its id was taken before, whether it is still queued or long printed. Check and
+ * append are one step, so overlapping tries of one tap can't both get in. A job pushed out by the cap
+ * is forgotten: it never printed, so it may be asked for again.
+ */
+export function appendOnce(
+  jobs: readonly JobSignal[],
+  taken: readonly Taken[],
+  sig: JobSignal,
+  now: number,
+  max = MAX_QUEUE,
+): { jobs: JobSignal[]; taken: Taken[]; evicted: JobSignal[]; repeat: boolean } {
+  if (taken.some((t) => t.id === sig.jobId) || jobs.some((j) => j.jobId === sig.jobId)) {
+    return { jobs: [...jobs], taken: [...taken], evicted: [], repeat: true };
+  }
+  const r = appendJobs(jobs, [sig], max);
+  const gone = new Set(r.evicted.map((j) => j.jobId));
+  const kept = [...taken, { id: sig.jobId, at: now }].filter((t) => !gone.has(t.id) && now - t.at < TAKEN_MS);
+  return { ...r, taken: kept.slice(-MAX_TAKEN), repeat: false };
+}
+
 /**
  * Pop the head if its jobId matches `token`. A missing token (null or "")
  * pops unconditionally. A non-matching token is dropped silently — a slow

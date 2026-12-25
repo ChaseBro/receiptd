@@ -17,6 +17,7 @@ import { DurableObject } from "cloudflare:workers";
 import {
   ackHead,
   appendJobs,
+  appendOnce,
   jobsKey,
   LEGACY_KV_RECHECK_MS,
   LEGACY_KV_WINDOW_MS,
@@ -26,6 +27,7 @@ import {
   statusOf,
   type JobSignal,
   type JobStatus,
+  type Taken,
 } from "./queue-core";
 
 export { jobsKey, legacyJobKey, MAX_QUEUE, type JobSignal, type JobStatus } from "./queue-core";
@@ -146,6 +148,21 @@ export class PrinterQueue extends DurableObject<QueueEnv> {
     return { depth: jobs.length, evicted };
   }
 
+  /** Append a job unless its id was ever taken (appendOnce); `repeat` says it was. Atomic like the rest. */
+  async enqueueOnce(printerId: string, sig: JobSignal): Promise<{ depth: number; evicted: JobSignal[]; repeat: boolean }> {
+    await this.ensureReady(printerId);
+    const taken = JSON.parse(this.get("taken") ?? "[]") as Taken[];
+    const r = appendOnce(this.load(), taken, sig, Date.now());
+    if (!r.repeat) {
+      this.ctx.storage.transactionSync(() => {
+        this.save(r.jobs);
+        this.set("taken", JSON.stringify(r.taken));
+      });
+    }
+    const at = r.jobs.findIndex((j) => j.jobId === sig.jobId);
+    return { depth: at + 1, evicted: r.evicted, repeat: r.repeat };
+  }
+
   async peek(printerId: string): Promise<JobSignal | null> {
     await this.ensureReady(printerId);
     return this.load()[0] ?? null;
@@ -196,6 +213,11 @@ export async function enqueue(ns: QueueNamespace, printerId: string, sig: JobSig
 /** Append several jobs atomically, contiguous (e.g. copies of one booth strip). */
 export async function enqueueMany(ns: QueueNamespace, printerId: string, sigs: JobSignal[]): Promise<EnqueueManyResult> {
   return stub(ns, printerId).enqueue(printerId, sigs);
+}
+
+/** Append one job unless its id was taken before, queued or printed (see PrinterQueue.enqueueOnce). */
+export async function enqueueOnce(ns: QueueNamespace, printerId: string, sig: JobSignal): Promise<EnqueueManyResult & { repeat: boolean }> {
+  return stub(ns, printerId).enqueueOnce(printerId, sig);
 }
 
 /** Head of the queue, unmodified. Used by POST poll and GET body fetch. */

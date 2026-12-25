@@ -1,5 +1,5 @@
 // The booth on bad party Wi-Fi, with no Worker and no port: every request is answered here, from
-// public/ on disk and a stand-in API (src/print-once.ts over an in-memory queue). Chromium's fake camera.
+// public/ on disk and a stand-in API (the queue rules of worker/src/queue-core.ts). Chromium's fake camera.
 //
 //   node e2e/party-wifi.e2e.mjs            # PUBLIC=<dir> runs another checkout's page (a baseline)
 import { chromium } from "playwright";
@@ -7,6 +7,7 @@ import { readFile } from "node:fs/promises";
 import { extname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { printOnce } from "../src/print-once.ts";
+import { appendOnce } from "../../worker/src/queue-core.ts";
 
 const PUBLIC = process.env.PUBLIC ?? fileURLToPath(new URL("../public", import.meta.url));
 const TYPES = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".wasm": "application/wasm", ".png": "image/png", ".svg": "image/svg+xml", ".woff2": "font/woff2", ".webmanifest": "application/manifest+json" };
@@ -17,11 +18,11 @@ const check = (name, ok, more = "") => { console.log(ok ? "ok  " : "FAIL", name,
 async function booth(onPrint) {
   const ctx = await browser.newContext({ viewport: { width: 820, height: 1180 }, permissions: ["camera"] });
   await ctx.addInitScript(() => { localStorage.setItem("booth.pin", '"1234"'); localStorage.setItem("booth.sound", "false"); });
-  const jobs = [], objs = new Map();
+  const jobs = []; let taken = [];
   const deps = {
-    r2: { get: async (k) => (objs.has(k) ? { text: async () => objs.get(k) } : null), put: async (k, v) => { objs.set(k, v); } },
-    status: async () => ({ status: "completed" }),
+    r2: { put: async () => {}, delete: async () => {} },
     enqueue: async (s) => { jobs.push(s.jobId); return { depth: 1 }; },
+    enqueueOnce: async (s) => { const r = appendOnce([], taken, s, Date.now()); taken = r.taken; if (!r.repeat) jobs.push(s.jobId); return { depth: 1, repeat: r.repeat }; },
   };
   let n = 0;
   await ctx.route("**/*", async (route) => {
@@ -30,7 +31,7 @@ async function booth(onPrint) {
     const json = (status, body) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });
     if (url.pathname === "/api/print") {
       const b = route.request().postDataJSON();
-      return onPrint(++n, { route, queue: async () => printOnce(deps, b.key ?? null, `old-${n}`, b.copies, "t", () => new Uint8Array()), json });
+      return onPrint(++n, { route, queue: async () => printOnce(deps, b.key ?? null, `old-${n}`, b.copies, "t", new Uint8Array()), json });
     }
     if (url.pathname === "/api/archive") return json(201, { ok: true });
     if (url.pathname === "/api/printer") return json(200, { code: 200, online: true, lastSeenSec: 1 });
@@ -66,7 +67,7 @@ const isOn = (page, id) => page.evaluate((i) => document.getElementById(i).class
 { // The request hangs. The printing screen must offer a way out.
   const b = await booth(() => {});
   await shoot(b.page); const t0 = Date.now(); await b.page.click("#printBtn");
-  const ok = await b.page.locator("#printErr.on").waitFor({ timeout: 40000 }).then(() => true, () => false);
+  const ok = await b.page.locator("#printErr.on").waitFor({ timeout: 50000 }).then(() => true, () => false);
   check("a hung request ends in 'try again'", ok, `(${((Date.now() - t0) / 1000).toFixed(0)} s)`);
   await b.ctx.close();
 }

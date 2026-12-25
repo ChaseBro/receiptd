@@ -177,9 +177,11 @@ public final class BoothAPI: @unchecked Sendable {
         return r
     }
 
-    func send<T: Decodable>(_ r: URLRequest, as: T.Type) async throws -> T {
+    func send<T: Decodable>(_ r: URLRequest, as: T.Type, stall: Double? = nil) async throws -> T {
         let (data, res): (Data, URLResponse)
-        do { (data, res) = try await session.data(for: r) } catch { throw BoothAPIError.network }
+        do {
+            if let stall { (data, res) = try await dataWatched(session, r, stall: stall) } else { (data, res) = try await session.data(for: r) }
+        } catch { throw BoothAPIError.network }
         let status = (res as? HTTPURLResponse)?.statusCode ?? 0
         if status == 401 { throw BoothAPIError.locked }
         guard (200..<300).contains(status) else {
@@ -198,19 +200,19 @@ public final class BoothAPI: @unchecked Sendable {
     /// bits: 0/1 per pixel, PRINT_WIDTH wide. All copies go out as one job.
     /// `key`: one per tap on Print. The Worker prints a key once (src/print-once.ts), so a second try
     /// after a lost answer is safe; "try again" on the printing screen passes the same key.
-    public func print(bits: [[UInt8]], height: Int, density: Int, speed: Int, key: String = newPrintKey(), retryWait: Double = PRINT_RETRY_WAIT) async throws -> PrintJob {
+    public func print(bits: [[UInt8]], height: Int, density: Int, speed: Int, key: String = newPrintKey(), retryWait: Double = PRINT_RETRY_WAIT, stall: Double? = nil) async throws -> PrintJob {
         let enc = bits.map { Data(packBits($0, PRINT_WIDTH, height)).base64EncodedString() }
         var body: [String: Any] = ["width": PRINT_WIDTH, "height": height, "bits": enc[0], "density": density, "speed": speed, "copies": bits.count, "key": key]
         if enc.count > 1 { body["bitsList"] = enc }
-        var r = try request("api/print", method: "POST", json: body)
-        r.timeoutInterval = PRINT_TIMEOUT
+        let r = try request("api/print", method: "POST", json: body)
+        let stall = stall ?? stallLimit(bytes: r.httpBody?.count ?? 0)
         for _ in 1..<PRINT_TRIES {
-            do { return try await send(r, as: PrintJob.self) } catch {
+            do { return try await send(r, as: PrintJob.self, stall: stall) } catch {
                 guard printRetryable(error) else { throw error }
                 try await Task.sleep(for: .seconds(retryWait))
             }
         }
-        return try await send(r, as: PrintJob.self)
+        return try await send(r, as: PrintJob.self, stall: stall)
     }
 
     public func job(_ id: String) async throws -> JobStatus {

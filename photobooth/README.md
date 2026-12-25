@@ -61,10 +61,12 @@ from the tap. The job is followed in the background (`/api/jobs/:id` every 3 s
 for up to 60 s + 30 s per copy: MQTT re-nudges if the first poke seems lost,
 and the printer badge for paper out etc.) without blocking the next shot. A
 failed request (network, non-2xx) shows 😕 + retry; a 401 locks the booth.
-Each tap on Print carries a `key`; the Worker prints a key once (`src/print-once.ts`,
-marker `print-keys/<key>.json` in JOBS_R2), so the booth asks again by itself after a
-lost answer or 15 s without one, and "try again" never makes a second strip. Deploy
-the Worker before shipping an app that retries: an older Worker ignores the key.
+Each tap on Print carries a `key`, and the PrinterQueue Durable Object takes a key once
+(`enqueueOnce`), so the booth asks again by itself after a lost answer or a stall, and
+"try again" never makes a second strip. A try is given up after 15 s without progress
+(plus 1 s per 100 KB, for what sits in network buffers), so six copies on slow Wi-Fi
+are left to finish. Deploy `worker/`, then the booth Worker, then the app: the booth
+calls the new method, and an older booth ignores the key.
 Timings: `public/timing.js` (iOS: `BoothCore/Timing.swift`).
 
 The camera stage is the photo slot's shape (4:3 for landscape frames, 4:5 for

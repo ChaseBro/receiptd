@@ -571,7 +571,7 @@ import { PRINT_WIDTH as W, luminance, packBits, toBase64 } from "./raster.js";
 import { play as playSound, unlockSounds } from "./sound.js";
 import { uprightRotation as orient } from "./orient.js";
 import { clampCountdown, shotCountdown, COUNTDOWN_MAX, CELEBRATE_MS, printScreenDone, followMs, perCopyMs, nudgeDue } from "./timing.js";
-import { newPrintKey, printOnce } from "./print-once.js";
+import { newPrintKey, postWatched, printOnce, stallLimitMs } from "./print-once.js";
 import { clampCopies, maxFaces, kidMax, startCopies, MAX_COPIES, START_COPIES, KID_MAX_COPIES } from "./copies.js";
 import { detectFaces, loadFaceDetector, rotateBoxes } from "./faces.js";
 import { archiveOriginals, archiveStrip, encodeOriginals, newSessionId, pause as pauseArchive, prioritize as prioritizeArchive, queueStats, resume as resumeArchive, startArchive, uploadNow } from "./archive.js";
@@ -650,10 +650,13 @@ function show(id) {
   if (id === "lock" || id === "settings" || id === "review") closeMine();   // "your photos" may stay up over printing → camera
 }
 async function api(path, opts = {}) {
-  const res = await fetch(path, { ...opts, headers: { "content-type": "application/json", "x-booth-pin": cfg().pin } });
-  if (res.status === 401) { S.set("pin"); stopCam(); show("lock"); throw new Error("locked"); }
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw Object.assign(new Error(body.error || "HTTP " + res.status), { status: res.status });
+  const res = await fetch(path, { ...opts, headers: apiHeaders() });
+  return answered(res.status, res.status === 401 ? {} : await res.json().catch(() => ({})));
+}
+const apiHeaders = () => ({ "content-type": "application/json", "x-booth-pin": cfg().pin });
+function answered(status, body) {
+  if (status === 401) { S.set("pin"); stopCam(); show("lock"); throw new Error("locked"); }
+  if (status < 200 || status >= 300) throw Object.assign(new Error(body.error || "HTTP " + status), { status });
   return body;
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -1171,9 +1174,12 @@ function cooldownMs() {   // 1s, growing to 15s when the button gets mashed (fro
 async function sendBits(bits, h, n = 1, key = newPrintKey()) {
   const c = cfg(), list = Array.isArray(bits) ? bits : [bits];
   const enc = list.map((b) => toBase64(packBits(b, W, h)));
-  return printOnce((signal) => api("/api/print", { method: "POST", signal,
-    body: JSON.stringify({ key, width: W, height: h, bits: enc[0], ...(enc.length > 1 ? { bitsList: enc } : {}),
-      density: c.density, speed: c.speed, copies: n }) }));
+  const text = JSON.stringify({ key, width: W, height: h, bits: enc[0], ...(enc.length > 1 ? { bitsList: enc } : {}),
+    density: c.density, speed: c.speed, copies: n });
+  return printOnce(async (signal, alive) => {
+    const r = await postWatched("/api/print", apiHeaders(), text, signal, alive);
+    return answered(r.status, r.body);
+  }, { stall: stallLimitMs(text.length) });
 }
 /** One 🧾 per copy: done ones turn mint, the one printing now bobs. */
 function renderTicks(n, done) {

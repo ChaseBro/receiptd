@@ -212,7 +212,7 @@ If signing the BoothCore resource bundle fails locally, add `CODE_SIGNING_ALLOWE
 Still to check (nothing here has run in a Simulator or on a device):
 
 1. Simulator, against a local server only: tap Print twice within 0.2 s. One job in `/api/jobs`.
-2. Simulator: Network Link Conditioner at 100 % loss, then Print. 😕 within about 35 s; turn it off and tap ↻. One job.
+2. Simulator: Network Link Conditioner at 100 % loss, then Print. 😕 within about 40 s; turn it off and tap ↻. One job.
 3. iPad, staging, printer on: Print, and turn Wi-Fi off as the slip starts to move, then on. One strip.
 4. iPad, web booth from the Home Screen: open the Camera app, come back. The picture moves within 2 s with no permission prompt.
 5. iPad and an Android phone after a deploy: add the booth to the Home Screen; both faces show in the icon.

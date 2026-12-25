@@ -7,7 +7,7 @@
 // receiptd-cprnt Worker owns the DO class and serves it on the printer's next
 // poll over WiFi.
 
-import { enqueueMany, jobStatus, type QueueNamespace } from "../../worker/src/queue";
+import { enqueueMany, enqueueOnce, jobStatus, type QueueNamespace } from "../../worker/src/queue";
 import { triggerPrinterPoll, type MqttEnv } from "../../worker/src/mqtt";
 import { printerHealth } from "./printer-status";
 import { buildStarPRNT, RASTER_WIDTH_PX } from "./starprnt";
@@ -164,21 +164,18 @@ export default {
       // All copies go out as ONE job: each copy is a complete StarPRNT stream
       // (init … raster … feed + cut) concatenated, so the printer runs them
       // back to back instead of poll → fetch → ack → wait between copies.
-      const bin = () => {
-        const bins = rasters.map((r) => buildStarPRNT(r, height, settings));
-        const parts = Array.from({ length: copies }, (_, i) => bins[Math.min(i, bins.length - 1)]!);
-        const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
-        parts.reduce((o, p) => (out.set(p, o), o + p.length), 0);
-        return out;
+      const bins = rasters.map((r) => buildStarPRNT(r, height, settings));
+      const parts = Array.from({ length: copies }, (_, i) => bins[Math.min(i, bins.length - 1)]!);
+      const bin = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+      parts.reduce((o, p) => (bin.set(p, o), o + p.length), 0);
+      const evict = <T extends { evicted: { r2Key: string }[] }>(res: T) => {
+        for (const ev of res.evicted) ctx.waitUntil(env.JOBS_R2.delete(ev.r2Key).catch(() => {}));
+        return res;
       };
       const reply = await printOnce({
         r2: env.JOBS_R2,
-        status: (id) => jobStatus(env.PRINTER_QUEUE, env.PRINTER_ID, id),
-        enqueue: async (sig) => {
-          const res = await enqueueMany(env.PRINTER_QUEUE, env.PRINTER_ID, [sig]);
-          for (const ev of res.evicted) ctx.waitUntil(env.JOBS_R2.delete(ev.r2Key).catch(() => {}));
-          return res;
-        },
+        enqueue: async (sig) => evict(await enqueueMany(env.PRINTER_QUEUE, env.PRINTER_ID, [sig])),
+        enqueueOnce: async (sig) => evict(await enqueueOnce(env.PRINTER_QUEUE, env.PRINTER_ID, sig)),
       }, (body.key as string | undefined) ?? null, base, copies, STARPRNT_MEDIA, bin);
       // Wake the printer now via MQTT (no-op unless configured; never throws).
       ctx.waitUntil(triggerPrinterPoll(env, env.PRINTER_MAC).then((r) => console.log("mqtt-trigger", JSON.stringify(r))));

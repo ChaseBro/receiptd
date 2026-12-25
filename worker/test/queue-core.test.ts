@@ -1,7 +1,7 @@
 // Run: node --test test/   (Node >= 23.6 strips TS types natively)
 import test from "node:test";
 import assert from "node:assert/strict";
-import { ackHead, appendJobs, mergeLegacy, parseKvQueue, statusOf, type JobSignal } from "../src/queue-core.ts";
+import { ackHead, appendJobs, appendOnce, TAKEN_MS, mergeLegacy, parseKvQueue, statusOf, type JobSignal } from "../src/queue-core.ts";
 
 const sig = (jobId: string): JobSignal => ({
   jobId,
@@ -79,4 +79,16 @@ test("mergeLegacy respects the cap and does not re-import ids already queued", (
   assert.deepEqual(ids(r.jobs), ["y", "z"]);
   assert.deepEqual(ids(r.evicted), ["x"]);
   assert.deepEqual(ids(r.added), ["z"]);
+});
+
+test("appendOnce takes an id once, queued or acked; forgets evicted and old ones", () => {
+  let r = appendOnce([], [], sig("a"), 1000, 2);
+  assert.equal(r.repeat, false);
+  assert.equal(appendOnce(r.jobs, r.taken, sig("a"), 1001, 2).repeat, true);
+  assert.equal(appendOnce([], r.taken, sig("a"), 1001, 2).repeat, true, "printed and gone");
+  r = appendOnce(r.jobs, r.taken, sig("b"), 1002, 2);
+  r = appendOnce(r.jobs, r.taken, sig("c"), 1003, 2);
+  assert.deepEqual(ids(r.evicted), ["a"]);
+  assert.equal(appendOnce(r.jobs, r.taken, sig("a"), 1004, 2).repeat, false, "pushed out, never printed");
+  assert.deepEqual(appendOnce([], r.taken, sig("d"), 1002 + TAKEN_MS, 2).taken.map((t) => t.id), ["c", "d"], "old ids are let go");
 });
