@@ -66,7 +66,8 @@ Each tap on Print carries a `key`, and the PrinterQueue Durable Object takes a k
 "try again" never makes a second strip. A try is given up after 15 s without progress
 (plus 1 s per 100 KB, for what sits in network buffers), so six copies on slow Wi-Fi
 are left to finish. Deploy `worker/`, then the booth Worker, then the app: the booth
-calls the new method, and an older booth ignores the key.
+calls the new method, and an older booth ignores the key. Roll back the other way
+round: the booth Worker (its page included) first, then `worker/`, or every print fails.
 Timings: `public/timing.js` (iOS: `BoothCore/Timing.swift`).
 
 The camera stage is the photo slot's shape (4:3 for landscape frames, 4:5 for
