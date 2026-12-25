@@ -196,6 +196,28 @@ has the slot's aspect; a `booth://setup` link lands on the camera; a rejected PI
 shows the lock screen (no share-the-booth button).
 If signing the BoothCore resource bundle fails locally, add `CODE_SIGNING_ALLOWED=NO`.
 
+## From walking up to a print in hand
+
+"How often" is a guess until it is measured.
+
+| moment | what goes wrong | how often | what happens now | how to measure |
+|---|---|---|---|---|
+| walk up | web: iOS took the camera (a call, another app, a sleep), so the picture is dead | most parties | it starts again by itself, or on the first tap | seconds from tap to flash |
+| shutter | a tap does nothing while the camera starts | sometimes | a "boo" | taps per photo |
+| Print | two quick taps | often | one print (the app ignores the second; the web button is gone by then) | jobs per session |
+| sending | the answer is lost or never comes | party Wi-Fi: a few a night | asks again once with the same key, then 😕; one strip either way | `repeat: true` answers |
+| printer | out of paper, asleep or offline after the confetti | each roll | the badge, for an adult; the child is not told | 201 to `completed` |
+| archive | a 403, a 404 or someone else's page answers | rare | the photos stay queued | `archive:` lines in `/api/log` |
+
+Still to check (nothing here has run in a Simulator or on a device):
+
+1. Simulator, against a local server only: tap Print twice within 0.2 s. One job in `/api/jobs`.
+2. Simulator: Network Link Conditioner at 100 % loss, then Print. 😕 within about 35 s; turn it off and tap ↻. One job.
+3. iPad, staging, printer on: Print, and turn Wi-Fi off as the slip starts to move, then on. One strip.
+4. iPad, web booth from the Home Screen: open the Camera app, come back. The picture moves within 2 s with no permission prompt.
+5. iPad and an Android phone after a deploy: add the booth to the Home Screen; both faces show in the icon.
+6. A child of 3–5, no help: seconds from walking up to paper in hand, and taps that did nothing.
+
 ## Ship (TestFlight)
 
 ```sh
