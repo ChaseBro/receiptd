@@ -10,6 +10,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="apple-mobile-web-app-title" content="Cheese!">
 <link rel="manifest" href="./manifest.webmanifest">
+<link rel="icon" href="/icons/favicon-32.png" sizes="32x32" type="image/png">
 <link rel="apple-touch-icon" href="./icons/icon-180.png">
 <title>Cheese! 📸</title>
 <link rel="preload" href="./fonts/lilita-one.woff2" as="font" type="font/woff2" crossorigin>
@@ -570,6 +571,7 @@ import { PRINT_WIDTH as W, luminance, packBits, toBase64 } from "./raster.js";
 import { play as playSound, unlockSounds } from "./sound.js";
 import { uprightRotation as orient } from "./orient.js";
 import { clampCountdown, shotCountdown, COUNTDOWN_MAX, CELEBRATE_MS, printScreenDone, followMs, perCopyMs, nudgeDue } from "./timing.js";
+import { newPrintKey, printOnce } from "./print-once.js";
 import { clampCopies, maxFaces, kidMax, startCopies, MAX_COPIES, START_COPIES, KID_MAX_COPIES } from "./copies.js";
 import { detectFaces, loadFaceDetector, rotateBoxes } from "./faces.js";
 import { archiveOriginals, archiveStrip, encodeOriginals, newSessionId, pause as pauseArchive, prioritize as prioritizeArchive, queueStats, resume as resumeArchive, startArchive, uploadNow } from "./archive.js";
@@ -651,7 +653,7 @@ async function api(path, opts = {}) {
   const res = await fetch(path, { ...opts, headers: { "content-type": "application/json", "x-booth-pin": cfg().pin } });
   if (res.status === 401) { S.set("pin"); stopCam(); show("lock"); throw new Error("locked"); }
   const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(body.error || "HTTP " + res.status);
+  if (!res.ok) throw Object.assign(new Error(body.error || "HTTP " + res.status), { status: res.status });
   return body;
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -672,7 +674,7 @@ const buzz = (p) => navigator.vibrate?.(p);
 
 // ---------- wake lock ----------
 async function keepAwake() { try { await navigator.wakeLock?.request("screen"); } catch {} }
-document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && stream) keepAwake(); });
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && stream) { keepAwake(); reviveCam(); } });
 
 // ---------- orientation ----------
 // Frames already arrive rotated to match the page, which turns with the iPad
@@ -846,10 +848,18 @@ async function startCam() {
     stream = await navigator.mediaDevices.getUserMedia({ audio: false,
       video: { facingMode: facing, width: { ideal: 1920 }, height: { ideal: 1440 } } });
     streamFacing = facing;
+    // iOS ends the camera when it takes it away (a call, another app, a long sleep): without this the
+    // booth keeps a dead picture and the shutter does nothing.
+    for (const t of stream.getVideoTracks()) t.addEventListener("ended", reviveCam);
     $("video").srcObject = stream;
     applyMirror();
     setTimeout(loadFaceDetector, 1500);   // lazy: after first paint + camera start
   } catch { sfx.boo(); $("camErr").classList.add("on"); }
+}
+/** The camera died while the booth wasn't looking: start it again (now if it's on screen, else when it's shown). */
+function reviveCam() {
+  if (document.visibilityState !== "visible" || busy || !$("cam").classList.contains("on") || !stream) return;
+  if (!stream.getVideoTracks().some((t) => t.readyState === "live")) startCam();
 }
 function stopCam() { stream?.getTracks().forEach((t) => t.stop()); stream = null; }
 /** Settings → Mirror preview: the selfie preview only (captures and prints are never mirrored). */
@@ -1025,6 +1035,7 @@ function syncOriginals() {
 }
 $("shutter").onclick = async () => {
   if (busy || !stream) return;
+  if (!$("video").videoWidth || !stream.getVideoTracks().some((t) => t.readyState === "live")) { sfx.boo(); reviveCam(); return; }
   closeMine();
   busy = true; $("shutter").disabled = true; sfx.tap();
   const c = cfg(); frames = []; rotations = [];
@@ -1157,12 +1168,12 @@ function cooldownMs() {   // 1s, growing to 15s when the button gets mashed (fro
   return printTimes.length < 2 ? 1000 : Math.min(15000, 1000 + (printTimes.length - 1) * 3500);
 }
 /** bits: one bitmap, or one per copy (each relieved for the head heat it will meet). */
-async function sendBits(bits, h, n = 1) {
+async function sendBits(bits, h, n = 1, key = newPrintKey()) {
   const c = cfg(), list = Array.isArray(bits) ? bits : [bits];
   const enc = list.map((b) => toBase64(packBits(b, W, h)));
-  return api("/api/print", { method: "POST",
-    body: JSON.stringify({ width: W, height: h, bits: enc[0], ...(enc.length > 1 ? { bitsList: enc } : {}),
-      density: c.density, speed: c.speed, copies: n }) });
+  return printOnce((signal) => api("/api/print", { method: "POST", signal,
+    body: JSON.stringify({ key, width: W, height: h, bits: enc[0], ...(enc.length > 1 ? { bitsList: enc } : {}),
+      density: c.density, speed: c.speed, copies: n }) }));
 }
 /** One 🧾 per copy: done ones turn mint, the one printing now bobs. */
 function renderTicks(n, done) {
@@ -1206,6 +1217,7 @@ function showJobProgress(view, s, n, h) {
   }
 }
 
+let printKey = "";   // one per tap on Print; "try again" keeps it, so a lost answer never prints twice
 async function printFlow() {
   clearTimeout(idleT);
   show("printing"); $("printErr").classList.remove("on");
@@ -1223,7 +1235,7 @@ async function printFlow() {
     // Re-render every copy from the head heat right now (time has passed since
     // the preview, and copy k+1 starts as hot as copy k left the head).
     const r = await dither(lastBits.gray, lastBits.h, lastBits.segs, n, headHeat());
-    const job = await sendBits(r.bits, lastBits.h, n);
+    const job = await sendBits(r.bits, lastBits.h, n, printKey);
     S.set("coachDone", true);   // a print went out from this device: no more how-to
     resumeArchive();
     if (session) {   // background: the exact printed bitmap (copy 1) + any ↻ fixes
@@ -1258,7 +1270,7 @@ async function printFlow() {
     if (err.message !== "locked") { sfx.boo(); $("printErr").classList.add("on"); }
   } finally { resumeArchive(); if (printingNow) { printingNow = false; if (!$("mine").hidden) armMineClose(); } }
 }
-$("printBtn").onclick = () => { sfx.tap(); printFlow(); };
+$("printBtn").onclick = () => { sfx.tap(); printKey = newPrintKey(); printFlow(); };
 $("printRetry").onclick = () => { sfx.tap(); printFlow(); };
 $("printBack").onclick = () => { sfx.boop(); show("cam"); };
 

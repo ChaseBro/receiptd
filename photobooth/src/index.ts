@@ -7,12 +7,13 @@
 // receiptd-cprnt Worker owns the DO class and serves it on the printer's next
 // poll over WiFi.
 
-import { enqueueMany, jobStatus, type JobSignal, type QueueNamespace } from "../../worker/src/queue";
+import { enqueueMany, jobStatus, type QueueNamespace } from "../../worker/src/queue";
 import { triggerPrinterPoll, type MqttEnv } from "../../worker/src/mqtt";
 import { printerHealth } from "./printer-status";
 import { buildStarPRNT, RASTER_WIDTH_PX } from "./starprnt";
 import { handleArchive } from "./archive-api";
 import { handleAlbum, handleEvents } from "./events-api";
+import { PRINT_KEY_RE, printOnce } from "./print-once";
 import { handleSessionShare, handleSessionShareCreate } from "./session-share";
 
 interface Env extends MqttEnv {
@@ -104,12 +105,13 @@ export default {
 
     // POST /api/print { width: 576, height, bits: base64, copies?: 1..6 } —
     // 1 bit/px, MSB first, 1 = black, rows packed to width/8 bytes. Returns
-    // { id, ids } — one job per copy, in print order.
+    // { id, ids } — one job per copy, in print order. `key` (one per tap): a repeat of
+    // a key already queued or printed gets the same answer, not a second strip.
     if (url.pathname === "/api/print" && req.method === "POST") {
       if (Number(req.headers.get("content-length") ?? "0") > MAX_BODY) {
         return json(413, { error: "too_large" });
       }
-      let body: { width?: unknown; height?: unknown; bits?: unknown; bitsList?: unknown; density?: unknown; speed?: unknown; copies?: unknown };
+      let body: { width?: unknown; height?: unknown; bits?: unknown; bitsList?: unknown; density?: unknown; speed?: unknown; copies?: unknown; key?: unknown };
       try {
         body = await req.json();
       } catch {
@@ -141,6 +143,8 @@ export default {
       const copies = body.copies === undefined ? 1 : intIn(body.copies, 1, MAX_COPIES);
       if (copies === undefined) return json(400, { error: "invalid_copies" });
 
+      if (body.key !== undefined && !(typeof body.key === "string" && PRINT_KEY_RE.test(body.key))) return json(400, { error: "invalid_key" });
+
       // One R2 object per copy: receiptd-cprnt deletes a job's r2Key when the
       // printer acks it, so a shared key would vanish after the first copy.
       const base = `booth-${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 8)}`;
@@ -157,20 +161,28 @@ export default {
         }
         if (rasters.some((r) => r.length !== raster.length)) return json(400, { error: "raster_size_mismatch" });
       }
-      const bins = rasters.map((r) => buildStarPRNT(r, height, settings));
       // All copies go out as ONE job: each copy is a complete StarPRNT stream
       // (init … raster … feed + cut) concatenated, so the printer runs them
       // back to back instead of poll → fetch → ack → wait between copies.
-      const parts = Array.from({ length: copies }, (_, i) => bins[Math.min(i, bins.length - 1)]!);
-      const bin = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
-      parts.reduce((o, p) => (bin.set(p, o), o + p.length), 0);
-      const sig: JobSignal = { jobId: base, r2Key: `jobs/${base}.bin`, contentType: STARPRNT_MEDIA, createdAt: Date.now() };
-      await env.JOBS_R2.put(sig.r2Key, bin, { httpMetadata: { contentType: STARPRNT_MEDIA } });
-      const res = await enqueueMany(env.PRINTER_QUEUE, env.PRINTER_ID, [sig]);
+      const bin = () => {
+        const bins = rasters.map((r) => buildStarPRNT(r, height, settings));
+        const parts = Array.from({ length: copies }, (_, i) => bins[Math.min(i, bins.length - 1)]!);
+        const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+        parts.reduce((o, p) => (out.set(p, o), o + p.length), 0);
+        return out;
+      };
+      const reply = await printOnce({
+        r2: env.JOBS_R2,
+        status: (id) => jobStatus(env.PRINTER_QUEUE, env.PRINTER_ID, id),
+        enqueue: async (sig) => {
+          const res = await enqueueMany(env.PRINTER_QUEUE, env.PRINTER_ID, [sig]);
+          for (const ev of res.evicted) ctx.waitUntil(env.JOBS_R2.delete(ev.r2Key).catch(() => {}));
+          return res;
+        },
+      }, (body.key as string | undefined) ?? null, base, copies, STARPRNT_MEDIA, bin);
       // Wake the printer now via MQTT (no-op unless configured; never throws).
       ctx.waitUntil(triggerPrinterPoll(env, env.PRINTER_MAC).then((r) => console.log("mqtt-trigger", JSON.stringify(r))));
-      for (const ev of res.evicted) ctx.waitUntil(env.JOBS_R2.delete(ev.r2Key).catch(() => {}));
-      return json(201, { id: base, ids: [base], copies, status: "pending", position: res.depth });
+      return json(201, reply);
     }
 
     // POST /api/sessions/:id/share → a 24 h "your photos" link for one session.

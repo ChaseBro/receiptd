@@ -61,6 +61,10 @@ from the tap. The job is followed in the background (`/api/jobs/:id` every 3 s
 for up to 60 s + 30 s per copy: MQTT re-nudges if the first poke seems lost,
 and the printer badge for paper out etc.) without blocking the next shot. A
 failed request (network, non-2xx) shows 😕 + retry; a 401 locks the booth.
+Each tap on Print carries a `key`; the Worker prints a key once (`src/print-once.ts`,
+marker `print-keys/<key>.json` in JOBS_R2), so the booth asks again by itself after a
+lost answer or 15 s without one, and "try again" never makes a second strip. Deploy
+the Worker before shipping an app that retries: an older Worker ignores the key.
 Timings: `public/timing.js` (iOS: `BoothCore/Timing.swift`).
 
 The camera stage is the photo slot's shape (4:3 for landscape frames, 4:5 for
@@ -206,6 +210,7 @@ Storage (PHOTOS bucket, same prefix as the archive): `events/<slug>/event.json`,
 ```sh
 npm test                 # unit + API (in-memory R2) + design lint + printer badge / icons
 npm run dev:e2e          # local booth + cprnt DO (PIN from .dev.vars: BOOTH_PIN=1234)
+node e2e/party-wifi.e2e.mjs   # needs no dev server: lost and hung prints, a camera that dies
 npm run test:e2e         # Playwright: party → booth (fake camera) → 5 strips, QR decoded → print → album;
                          #   share.e2e: stage shape, share-the-booth placement + PIN, share photo → /s/<token> → expiry
                          #   receipt-hero.e2e: real strips → /s/, /a/, /a/<session>, slideshow lead with the receipt
@@ -235,7 +240,8 @@ multipart): originals once the review screen is up, then `strip.png` +
 `printed: true` once the print is enqueued (and the originals again if ↻
 changed them). Uploads pause while a print is being sent. The queue lives in
 IndexedDB, retries with backoff (on load, `online`, every minute), and drops
-the oldest sessions beyond 300 MB. Failures are reported to `/api/log`
+the oldest sessions beyond 300 MB. Photos leave the queue only on the Worker's own
+`{ ok: true }`, or its own refusal of the data; any other answer is retried. Failures are reported to `/api/log`
 (rate-limited, no image data). On iPad, use the Home Screen app: Safari can
 evict a plain tab's IndexedDB after 7 days without a visit.
 
@@ -250,6 +256,9 @@ One-time setup: `wrangler r2 bucket create receiptd-photos` (keep it private:
 no r2.dev URL, no custom domain).
 
 ## Release flow (don't test on the live booth)
+
+Icons: `node scripts/web-icons.mjs` renders `public/icons/` and the favicon from the
+app's `ios/tools/icon.svg`.
 
 ```sh
 npm test                 # raster tests + design lint

@@ -161,6 +161,7 @@ struct Preview { var bits: [UInt8]; var gray: [Float]; var layout: StripLayout; 
     private var shareURLs: [String: String] = [:]          // session id → its /s/<token> link (one per session)
     private var mineCloseTask: Task<Void, Never>?
     private var printingNow = false
+    private var printKey = ""
     private var printedStrip: (id: String, bits: [UInt8], h: Int)?   // copy 1 as printed, for the share sheet
     private var lastTouch = Date()
     private var idleTask: Task<Void, Never>?
@@ -570,8 +571,11 @@ struct Preview { var bits: [UInt8]; var gray: [Float]; var layout: StripLayout; 
 
     // MARK: print
 
-    func printStrip() async {
-        guard let s = shot, let pv = preview else { return }
+    /// `retry`: "try again" after a failure keeps the tap's key, so a lost answer never prints twice.
+    func printStrip(retry: Bool = false) async {
+        // `printingNow`: a second quick tap on Print (kids) lands before the screen changes.
+        guard !printingNow, let s = shot, let pv = preview else { return }
+        if !retry { printKey = newPrintKey() }
         idleTask?.cancel(); touched()
         Sfx.shared.play("whirr")
         let n = copies
@@ -586,7 +590,7 @@ struct Preview { var bits: [UInt8]; var gray: [Float]; var layout: StripLayout; 
             // Re-render every copy from the head heat right now.
             let segs = stripSegments(pv.layout, gain: settings.gain), sink = headHeatNow, gray = pv.gray, H = pv.layout.H
             let r = await Task.detached(priority: .userInitiated) { ditherStrip(gray, w: PRINT_WIDTH, h: H, segments: segs, copies: n, sinkStart: sink) }.value
-            let job = try await api.print(bits: r.bits, height: H, density: settings.density, speed: settings.speed)
+            let job = try await api.print(bits: r.bits, height: H, density: settings.density, speed: settings.speed, key: printKey)
             settings.coachDone = true; coachDone = true   // a print went out from this device: no more how-to
             await archive.resume()
             printedStrip = (s.id, r.bits[0], H)
@@ -664,7 +668,7 @@ struct Preview { var bits: [UInt8]; var gray: [Float]; var layout: StripLayout; 
         }
     }
 
-    func printRetry() async { Sfx.shared.play("tap"); await printStrip() }
+    func printRetry() async { Sfx.shared.play("tap"); await printStrip(retry: true) }
     func printBack() { Sfx.shared.play("boop"); screen = .camera }
 
     // MARK: app lifecycle

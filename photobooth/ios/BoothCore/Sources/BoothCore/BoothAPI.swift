@@ -196,11 +196,21 @@ public final class BoothAPI: @unchecked Sendable {
 
     /// POST /api/print: one bitmap per copy (each relieved for the head heat it meets).
     /// bits: 0/1 per pixel, PRINT_WIDTH wide. All copies go out as one job.
-    public func print(bits: [[UInt8]], height: Int, density: Int, speed: Int) async throws -> PrintJob {
+    /// `key`: one per tap on Print. The Worker prints a key once (src/print-once.ts), so a second try
+    /// after a lost answer is safe; "try again" on the printing screen passes the same key.
+    public func print(bits: [[UInt8]], height: Int, density: Int, speed: Int, key: String = newPrintKey(), retryWait: Double = PRINT_RETRY_WAIT) async throws -> PrintJob {
         let enc = bits.map { Data(packBits($0, PRINT_WIDTH, height)).base64EncodedString() }
-        var body: [String: Any] = ["width": PRINT_WIDTH, "height": height, "bits": enc[0], "density": density, "speed": speed, "copies": bits.count]
+        var body: [String: Any] = ["width": PRINT_WIDTH, "height": height, "bits": enc[0], "density": density, "speed": speed, "copies": bits.count, "key": key]
         if enc.count > 1 { body["bitsList"] = enc }
-        return try await send(request("api/print", method: "POST", json: body), as: PrintJob.self)
+        var r = try request("api/print", method: "POST", json: body)
+        r.timeoutInterval = PRINT_TIMEOUT
+        for _ in 1..<PRINT_TRIES {
+            do { return try await send(r, as: PrintJob.self) } catch {
+                guard printRetryable(error) else { throw error }
+                try await Task.sleep(for: .seconds(retryWait))
+            }
+        }
+        return try await send(r, as: PrintJob.self)
     }
 
     public func job(_ id: String) async throws -> JobStatus {
