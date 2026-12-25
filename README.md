@@ -1,3 +1,5 @@
+<img src="docs/assets/logo.svg" width="96" height="96" alt="">
+
 # receiptd
 
 > The thermal printing CLI for humans and agents.
