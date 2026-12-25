@@ -547,7 +547,9 @@ final class BoothFlowUITests: XCTestCase {
         XCTAssertLessThan(hand.frame.maxY, shutter.frame.midY, "above it, pointing down")
         sleep(1); _ = shotTo("coach", "1-camera-hand-on-shutter")
         shutter.tap()
-        XCTAssert(hand.waitForNonExistence(timeout: 3), "gone for the countdown + flash")
+        // An instant shot can reach review before this looks: gone, or already on Print, but not left on the shutter.
+        let moved = expectation(for: NSPredicate { _, _ in !hand.exists || hand.value as? String == "print" }, evaluatedWith: nil)
+        wait(for: [moved], timeout: 5)
         let printBtn = app.buttons["Print"]
         XCTAssert(printBtn.waitForExistence(timeout: 30))
         XCTAssert(hand.waitForExistence(timeout: 10), "review: the hand again")
