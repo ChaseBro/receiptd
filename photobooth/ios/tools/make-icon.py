@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Generate the Receipt Photo Booth app icon ("Thermal Arcade" style).
+"""Superseded 2026-12-25: the app icon is icon.svg, beside this file. This draws the one before it,
+and running it would overwrite the new icon.
+
+Generate the Receipt Photo Booth app icon ("Thermal Arcade" style).
 
 Everything is drawn as vector-ish shapes with Pillow at 2048 px and
 downsampled to 1024 — no emoji, no fonts, no external artwork.
